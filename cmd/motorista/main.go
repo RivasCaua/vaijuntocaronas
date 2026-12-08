@@ -10,14 +10,23 @@ import (
 	"strings"
 	"time"
 
+	"vaijunto/pkg/ledger"
 	"vaijunto/pkg/protocolo"
 )
 
 type SessaoCliente struct {
-	Token   string
-	Usuario string
-	Nome    string
-	Papel   string
+	Token      string
+	Usuario    string
+	Nome       string
+	Papel      string
+	Identidade *ledger.Identidade
+}
+
+// caminhoChaveCliente deriva um caminho de arquivo estavel para a chave privada Ed25519 de um login -
+// a chave fica SEMPRE no computador do proprio motorista, nunca trafega para o servidor nem para
+// nenhuma outra empresa (item 8 do barema - Identidade e Assinatura).
+func caminhoChaveCliente(login string) string {
+	return fmt.Sprintf("dados_cliente/motorista_%s.key", login)
 }
 
 func main() {
@@ -68,8 +77,12 @@ func main() {
 			fmt.Println("1. Publicar carona (Estilo Uber: Inicio -> Fim -> Paradas)")
 			fmt.Println("2. Minhas caronas publicadas")
 			fmt.Println("3. Cancelar carona")
-			fmt.Println("4. Logout")
-			fmt.Println("5. Encerrar aplicacao")
+			fmt.Println("4. Ver saldo (creditos VJC)")
+			fmt.Println("5. Ver extrato (ledger - valor e reputacao)")
+			fmt.Println("6. Avaliar passageiro")
+			fmt.Println("7. Denunciar passageiro")
+			fmt.Println("8. Logout")
+			fmt.Println("9. Encerrar aplicacao")
 			fmt.Print("Opcao: ")
 
 			opcao := lerLinha(scannerTeclado)
@@ -81,9 +94,17 @@ func main() {
 			case "3":
 				cancelarCarona(conn, scannerRede, scannerTeclado, sessao.Token)
 			case "4":
+				verSaldo(conn, scannerRede, sessao.Token)
+			case "5":
+				verExtrato(conn, scannerRede, sessao.Token)
+			case "6":
+				avaliarOuDenunciar(conn, scannerRede, scannerTeclado, sessao, protocolo.AcaoAvaliar)
+			case "7":
+				avaliarOuDenunciar(conn, scannerRede, scannerTeclado, sessao, protocolo.AcaoDenunciar)
+			case "8":
 				fmt.Printf("[INFO] Logout efetuado para o usuario '%s'.\n", sessao.Usuario)
 				sessao = nil
-			case "5", "sair":
+			case "9", "sair":
 				fmt.Println("[INFO] Aplicacao encerrada.")
 				return
 			default:
@@ -246,6 +267,117 @@ func cancelarCarona(conn net.Conn, scannerRede, scannerTeclado *bufio.Scanner, t
 	}
 }
 
+// verSaldo consulta o saldo corrente (derivado do ledger replicado do consorcio) da propria conta.
+func verSaldo(conn net.Conn, scannerRede *bufio.Scanner, token string) {
+	req := protocolo.Requisicao{Acao: protocolo.AcaoConsultarSaldo, Token: token}
+	if err := protocolo.EnviarMensagem(conn, req); err != nil {
+		fmt.Printf("[ERRO] Falha ao consultar saldo: %v\n", err)
+		return
+	}
+	var resp protocolo.Resposta
+	if err := protocolo.LerMensagem(scannerRede, &resp); err != nil {
+		fmt.Printf("[ERRO] Falha ao ler resposta: %v\n", err)
+		return
+	}
+	if resp.Status != protocolo.StatusOK {
+		fmt.Printf("[ERRO] %s\n", resp.Erro)
+		return
+	}
+	fmt.Printf("\n[SALDO] Creditos disponiveis (VJC): %.2f\n", resp.Saldo)
+}
+
+// verExtrato lista o historico completo (valor + reputacao) da propria conta direto do ledger
+// replicado - qualquer nodo do consorcio responderia o mesmo (item 9 - Auditoria).
+func verExtrato(conn net.Conn, scannerRede *bufio.Scanner, token string) {
+	req := protocolo.Requisicao{Acao: protocolo.AcaoConsultarExtrato, Token: token}
+	if err := protocolo.EnviarMensagem(conn, req); err != nil {
+		fmt.Printf("[ERRO] Falha ao consultar extrato: %v\n", err)
+		return
+	}
+	var resp protocolo.Resposta
+	if err := protocolo.LerMensagem(scannerRede, &resp); err != nil {
+		fmt.Printf("[ERRO] Falha ao ler resposta: %v\n", err)
+		return
+	}
+	if resp.Status != protocolo.StatusOK {
+		fmt.Printf("[ERRO] %s\n", resp.Erro)
+		return
+	}
+	if len(resp.Extrato) == 0 {
+		fmt.Println("\n[INFO] Nenhum evento registrado ainda no ledger para esta conta.")
+		return
+	}
+	fmt.Println("\n====================================================")
+	fmt.Println("     EXTRATO DO LEDGER (bloco a bloco, com hash)")
+	fmt.Println("====================================================")
+	for _, b := range resp.Extrato {
+		t := b.Transacao
+		fmt.Printf("[bloco %d] tipo=%s reserva=%s valor_total=%.2f hash=%s...\n", b.Indice, t.Tipo, t.ReservaID, t.ValorTotal(), b.Hash[:16])
+	}
+}
+
+// avaliarOuDenunciar monta e assina uma transacao de reputacao (AVALIACAO ou DENUNCIA) vinculada ao
+// login do passageiro informado - precisa primeiro resolver a chave publica desse passageiro no
+// ledger (CONSULTAR_CHAVE_PUBLICA), porque e essa chave que entra no campo assinado ContaAlvo.
+func avaliarOuDenunciar(conn net.Conn, scannerRede, scannerTeclado *bufio.Scanner, sessao *SessaoCliente, acao string) {
+	if sessao.Identidade == nil {
+		fmt.Println("[ERRO] Identidade criptografica local indisponivel.")
+		return
+	}
+
+	fmt.Print("\nLogin do passageiro: ")
+	loginAlvo := lerLinha(scannerTeclado)
+
+	reqChave := protocolo.Requisicao{Acao: protocolo.AcaoConsultarChavePublica, Usuario: loginAlvo}
+	if err := protocolo.EnviarMensagem(conn, reqChave); err != nil {
+		fmt.Printf("[ERRO] Falha ao consultar chave do passageiro: %v\n", err)
+		return
+	}
+	var respChave protocolo.Resposta
+	if err := protocolo.LerMensagem(scannerRede, &respChave); err != nil {
+		fmt.Printf("[ERRO] Falha ao ler resposta: %v\n", err)
+		return
+	}
+	if respChave.Status != protocolo.StatusOK {
+		fmt.Printf("[ERRO] %s\n", respChave.Erro)
+		return
+	}
+
+	tx := ledger.Transacao{ContaAlvo: respChave.ChavePublica, De: sessao.Identidade.ChavePublicaHex()}
+
+	if acao == protocolo.AcaoAvaliar {
+		tx.Tipo = ledger.TxAvaliacao
+		fmt.Print("Nota (1 a 5): ")
+		nota, _ := strconv.Atoi(lerLinha(scannerTeclado))
+		tx.Nota = nota
+	} else {
+		tx.Tipo = ledger.TxDenuncia
+		fmt.Print("Motivo da denuncia: ")
+		tx.Motivo = lerLinha(scannerTeclado)
+	}
+
+	if err := tx.Assinar(sessao.Identidade); err != nil {
+		fmt.Printf("[ERRO] Falha ao assinar: %v\n", err)
+		return
+	}
+
+	req := protocolo.Requisicao{Acao: acao, Token: sessao.Token, TransacaoLedger: &tx}
+	if err := protocolo.EnviarMensagem(conn, req); err != nil {
+		fmt.Printf("[ERRO] Falha ao enviar: %v\n", err)
+		return
+	}
+	var resp protocolo.Resposta
+	if err := protocolo.LerMensagem(scannerRede, &resp); err != nil {
+		fmt.Printf("[ERRO] Falha ao ler resposta: %v\n", err)
+		return
+	}
+	if resp.Status == protocolo.StatusOK {
+		fmt.Printf("[SUCESSO] %s\n", resp.Mensagem)
+	} else {
+		fmt.Printf("[ERRO] %s\n", resp.Erro)
+	}
+}
+
 func escolherCidade(scanner *bufio.Scanner, cidades []string, titulo string) string {
 	fmt.Printf("\n--- %s ---\n", titulo)
 	for i, c := range cidades {
@@ -287,12 +419,31 @@ func cadastrar(conn net.Conn, scannerRede *bufio.Scanner, scannerTeclado *bufio.
 	fmt.Print("Senha: ")
 	senha := lerLinha(scannerTeclado)
 
+	// Gera (ou carrega, se ja existir) a identidade criptografica deste login - a chave privada
+	// nunca sai deste processo. O registro de identidade no ledger e auto-assinado: prova que quem
+	// esta se cadastrando possui mesmo a chave privada correspondente.
+	identidade, err := ledger.CarregarOuCriarIdentidade(caminhoChaveCliente(usuario))
+	if err != nil {
+		fmt.Printf("[ERRO] Falha ao preparar identidade criptografica local: %v\n", err)
+		return
+	}
+	txIdentidade := ledger.Transacao{
+		Tipo:          ledger.TxRegistroIdentidade,
+		De:            identidade.ChavePublicaHex(),
+		LoginCadastro: usuario,
+	}
+	if err := txIdentidade.Assinar(identidade); err != nil {
+		fmt.Printf("[ERRO] Falha ao assinar registro de identidade: %v\n", err)
+		return
+	}
+
 	req := protocolo.Requisicao{
-		Acao:    protocolo.AcaoCadastrar,
-		Nome:    nome,
-		Usuario: usuario,
-		Senha:   senha,
-		Papel:   protocolo.PapelMotorista,
+		Acao:            protocolo.AcaoCadastrar,
+		Nome:            nome,
+		Usuario:         usuario,
+		Senha:           senha,
+		Papel:           protocolo.PapelMotorista,
+		TransacaoLedger: &txIdentidade,
 	}
 
 	if err := protocolo.EnviarMensagem(conn, req); err != nil {
@@ -343,11 +494,18 @@ func login(conn net.Conn, scannerRede *bufio.Scanner, scannerTeclado *bufio.Scan
 			return nil
 		}
 		fmt.Printf("[SUCESSO] %s\n", resp.Mensagem)
+
+		identidade, err := ledger.CarregarOuCriarIdentidade(caminhoChaveCliente(usuario))
+		if err != nil {
+			fmt.Printf("[AVISO] Falha ao carregar identidade criptografica local (recursos de ledger ficarao indisponiveis nesta sessao): %v\n", err)
+		}
+
 		return &SessaoCliente{
-			Token:   resp.Token,
-			Usuario: usuario,
-			Nome:    resp.Nome,
-			Papel:   resp.Papel,
+			Token:      resp.Token,
+			Usuario:    usuario,
+			Nome:       resp.Nome,
+			Papel:      resp.Papel,
+			Identidade: identidade,
 		}
 	}
 

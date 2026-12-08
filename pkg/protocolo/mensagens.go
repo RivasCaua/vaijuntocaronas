@@ -1,5 +1,7 @@
 package protocolo
 
+import "vaijunto/pkg/ledger"
+
 const (
 	// Constantes de ações para mensagens
 	AcaoCadastrar         = "CADASTRAR"
@@ -15,6 +17,15 @@ const (
 	AcaoPrepararHold      = "PREPARAR_HOLD"
 	AcaoConfirmarHold     = "CONFIRMAR_HOLD"
 	AcaoAbortarHold       = "ABORTAR_HOLD"
+
+	// Ações do ledger distribuído (Problema 3 - moeda digital, pagamento, reputação, identidade)
+	AcaoConsultarChavePublica = "CONSULTAR_CHAVE_PUBLICA" // resolve a chave publica ja registrada de um login
+	AcaoComprometerCreditos   = "COMPROMETER_CREDITOS"     // retem os creditos do passageiro apos a reserva de vagas confirmar
+	AcaoConcluirViagem        = "CONCLUIR_VIAGEM"           // libera o comprometimento, pagando os motoristas de cada trecho
+	AcaoAvaliar               = "AVALIAR"                   // registra uma avaliacao (nota 1-5) vinculada ao usuario avaliado
+	AcaoDenunciar             = "DENUNCIAR"                 // registra uma denuncia vinculada ao usuario denunciado
+	AcaoConsultarSaldo        = "CONSULTAR_SALDO"           // saldo corrente da propria conta no ledger
+	AcaoConsultarExtrato      = "CONSULTAR_EXTRATO"         // historico completo (valor + reputacao) da propria conta
 )
 
 const (
@@ -118,6 +129,13 @@ type Requisicao struct {
 	LamportTempo   uint64       `json:"lamport_tempo,omitempty"`
 	LamportNodoID  string       `json:"lamport_nodo_id,omitempty"`
 	Trechos        []ItemTrecho `json:"trechos,omitempty"`
+
+	// Campos do ledger distribuido - preenchidos e ja assinados PELO CLIENTE (a chave privada nunca
+	// sai do processo do cliente). TransacaoLedger carrega qualquer transacao pre-assinada: o registro
+	// de identidade no cadastro, o comprometimento de creditos na reserva, uma avaliacao ou denuncia.
+	ChavePublica       string             `json:"chave_publica,omitempty"`
+	TransacaoLedger    *ledger.Transacao  `json:"transacao_ledger,omitempty"`
+	AssinaturaConclusao string            `json:"assinatura_conclusao,omitempty"` // CONCLUIR_VIAGEM: assinatura do ReservaID
 }
 
 type Resposta struct {
@@ -137,4 +155,9 @@ type Resposta struct {
 	Reservas    []ReservaDTO    `json:"reservas,omitempty"`
 	Holds       []HoldDTO       `json:"holds,omitempty"`
 	Hold        *HoldDTO        `json:"hold,omitempty"`
+
+	// Campos de resposta do ledger distribuido
+	ChavePublica string          `json:"chave_publica,omitempty"`
+	Saldo        float64         `json:"saldo,omitempty"`
+	Extrato      []*ledger.Bloco `json:"extrato,omitempty"`
 }

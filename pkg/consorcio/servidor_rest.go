@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vaijunto/pkg/estado"
+	"vaijunto/pkg/ledger"
 )
 
 // ServidorREST disponibiliza a API HTTP do nó para comunicação inter-servidores no consórcio.
@@ -25,6 +26,8 @@ type ServidorREST struct {
 	relogio     *RelogioLamport
 	wal         *WAL
 	coordenador *CoordenadorDistribuido
+	coordenadorLedger *CoordenadorLedger
+	identidadeNodo    *ledger.Identidade
 	httpServer  *http.Server
 	listener    net.Listener
 	porta       int
@@ -44,6 +47,15 @@ type ConfigServidorREST struct {
 	// recebidos de parceiros também atualizam esse mesmo mapa compartilhado. Opcional - testes que
 	// exercitam o ServidorREST isoladamente podem omitir este campo e usar o mapa local de sempre.
 	Coordenador *CoordenadorDistribuido
+	// CoordenadorLedger, quando informado, liga os endpoints REST do ledger distribuido (consenso,
+	// saldo, historico, auditoria de integridade) - opcional, para nao exigir o ledger em testes que
+	// exercitam somente o fluxo de reservas de carona.
+	CoordenadorLedger *CoordenadorLedger
+	// IdentidadeNodo e a chave do proprio nodo validador - precisa existir mesmo ANTES do
+	// CoordenadorLedger estar pronto, porque o endpoint /api/v1/ledger/chave-nodo e o que permite aos
+	// demais nodos descobrirem a chave publica deste durante o bootstrap do consenso (ver
+	// DefinirCoordenadorLedger para a ordem completa de inicializacao em cmd/servidor).
+	IdentidadeNodo *ledger.Identidade
 }
 
 // NovoServidorREST instancia a estrutura do servidor com suas dependências de domínio.
@@ -54,15 +66,36 @@ func NovoServidorREST(cfg ConfigServidorREST) *ServidorREST {
 	}
 
 	s := &ServidorREST{
-		nodoLocal:   cfg.NodoLocal,
-		membros:     mapaMembros,
-		gerenciador: cfg.Gerenciador,
-		relogio:     cfg.Relogio,
-		wal:         cfg.WAL,
-		coordenador: cfg.Coordenador,
+		nodoLocal:         cfg.NodoLocal,
+		membros:           mapaMembros,
+		gerenciador:       cfg.Gerenciador,
+		relogio:           cfg.Relogio,
+		wal:               cfg.WAL,
+		coordenador:       cfg.Coordenador,
+		coordenadorLedger: cfg.CoordenadorLedger,
+		identidadeNodo:    cfg.IdentidadeNodo,
 	}
 
 	return s
+}
+
+// DefinirCoordenadorLedger liga o coordenador de consenso do ledger a este servidor REST depois de
+// construido - necessario porque o CoordenadorLedger so pode ser criado depois que este nodo ja
+// descobriu a chave publica de TODOS os validadores parceiros (via /api/v1/ledger/chave-nodo), o que
+// por sua vez exige que o listener REST deste nodo ja esteja no ar para responder a mesma pergunta
+// aos parceiros. Antes desta chamada, os endpoints /api/v1/ledger/* respondem 501 (nao implementado).
+func (s *ServidorREST) DefinirCoordenadorLedger(cl *CoordenadorLedger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.coordenadorLedger = cl
+}
+
+// obterCoordenadorLedger devolve o coordenador do ledger sob trava de leitura - mesma cautela contra
+// corrida de dados ja adotada no resto do pacote (DefinirCoordenadorLedger escreve sob Lock()).
+func (s *ServidorREST) obterCoordenadorLedger() *CoordenadorLedger {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.coordenadorLedger
 }
 
 // Iniciar abre a porta de escuta HTTP e despacha o atendimento de requisições REST.
@@ -190,6 +223,7 @@ func (s *ServidorREST) registrarRotas(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/2pc/commit", s.handleCommit2PC)
 	mux.HandleFunc("/api/v1/2pc/abort", s.handleAbort2PC)
 	mux.HandleFunc("/api/v1/wal/sincronizar", s.handleSincronizarWAL)
+	s.registrarRotasLedger(mux)
 }
 
 // handleHealth verifica liveness básico.

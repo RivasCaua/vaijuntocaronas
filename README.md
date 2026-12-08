@@ -165,6 +165,11 @@ Toda reserva - local ou entre empresas - passa pelo mesmo protocolo de duas fase
 * `cmd/teste_falhas`: Robô de caos - sobe 3 processos reais do consórcio, mata um abruptamente
   (`SIGKILL`) em pleno funcionamento e audita detecção de falha, isolamento dos sobreviventes,
   compensação do 2PC e recuperação via WAL.
+* `cmd/teste_ledger`: Robô de validação do **ledger distribuído** (Problema 3) - sobe 3 processos
+  reais, cadastra usuários com identidade criptográfica própria, executa um pagamento de itinerário
+  entre empresas diferentes, tenta um **gasto duplo** real sob concorrência, derruba um nó durante o
+  consenso e **adultera o histórico** de um nó parado para provar que a rede detecta e se autocura.
+  Ver seção "Problema 3" abaixo.
 
 ### 2. Pacotes de Biblioteca e Domínio (`pkg/`)
 * `pkg/estado`: Gerenciador de estado em memória thread-safe. Usuários, caronas, reservas, holds
@@ -172,8 +177,12 @@ Toda reserva - local ou entre empresas - passa pelo mesmo protocolo de duas fase
 * `pkg/protocolo`: Mensagens JSON da camada de aplicação TCP (`Requisicao`, `Resposta`, DTOs),
   relógio de Lamport e utilitários de I/O em sockets.
 * `pkg/consorcio`: Camada de coordenação distribuída entre empresas - `CoordenadorDistribuido`
-  (Scatter-Gather, 2PC, heartbeat), `ServidorREST` (API HTTP inter-nós), `ClienteREST`, `WAL` e os
-  DTOs de rede do consórcio. Ver `docs/api_consorcio.md` para a especificação completa.
+  (Scatter-Gather, 2PC, heartbeat), `ServidorREST` (API HTTP inter-nós), `ClienteREST`, `WAL`,
+  `CoordenadorLedger` (consenso do ledger distribuído) e os DTOs de rede do consórcio. Ver
+  `docs/api_consorcio.md` para a especificação completa.
+* `pkg/ledger`: **Ledger distribuído do consórcio** (Problema 3) - identidade criptográfica
+  (Ed25519), transações de valor e de reputação, blocos encadeados por hash, e o consenso por quorum
+  que os replica entre os 3 nós. Ver seção "Problema 3" abaixo.
 
 ---
 
@@ -206,14 +215,326 @@ Toda reserva - local ou entre empresas - passa pelo mesmo protocolo de duas fase
     │   ├── io.go               # Escrita/Leitura de sockets TCP delimitados por \n
     │   ├── lamport.go          # Timestamp e comparação de relógio lógico
     │   └── mensagens.go        # Structs Requisicao e Resposta JSON
-    └── consorcio/              # Coordenação distribuída entre empresas
-        ├── modelo.go           # DTOs de rede do consórcio (NodoDTO, HeartbeatDTO, 2PC, ...)
-        ├── lamport.go          # Relógio lógico por nó (RelogioLamport)
-        ├── wal.go              # Write-Ahead Log (append-only, fsync, CRC32)
-        ├── cliente_rest.go     # Cliente HTTP resiliente para chamadas inter-nós
-        ├── servidor_rest.go    # Servidor HTTP inter-nós (handlers de todos os endpoints)
-        └── coordenador.go      # Scatter-Gather, Two-Phase Commit, heartbeat automático
+    ├── consorcio/              # Coordenação distribuída entre empresas
+    │   ├── modelo.go               # DTOs de rede do consórcio (NodoDTO, HeartbeatDTO, 2PC, ...)
+    │   ├── modelo_ledger.go         # DTOs do consenso do ledger (voto, finalizar, saldo, auditoria)
+    │   ├── lamport.go               # Relógio lógico por nó (RelogioLamport)
+    │   ├── wal.go                   # Write-Ahead Log (append-only, fsync, CRC32)
+    │   ├── cliente_rest.go          # Cliente HTTP resiliente para chamadas inter-nós
+    │   ├── cliente_rest_ledger.go   # Cliente HTTP do consenso/auditoria do ledger
+    │   ├── servidor_rest.go         # Servidor HTTP inter-nós (handlers de todos os endpoints)
+    │   ├── servidor_rest_ledger.go  # Endpoints REST do ledger (votar/finalizar/saldo/cadeia/integridade)
+    │   ├── coordenador.go           # Scatter-Gather, Two-Phase Commit, heartbeat automático
+    │   └── coordenador_ledger.go    # Consenso por quorum do ledger distribuído (Problema 3)
+    └── ledger/                 # Ledger distribuído do consórcio (Problema 3)
+        ├── identidade.go       # Pares de chaves Ed25519, assinatura/verificação
+        ├── transacao.go        # Tipos de transação (moeda e reputação), hash canônico, assinatura
+        ├── bloco.go            # Bloco encadeado por hash (imutabilidade/adulteração)
+        ├── razao.go            # Ledger: cadeia, estado derivado (saldos/comprometimentos), persistência
+        └── consenso.go         # Validação de regras de negócio, consenso por quorum (propor/votar/finalizar)
 ```
+
+---
+
+## Problema 3 — Ledger Distribuído (Moeda Digital, Pagamento, Reputação e Identidade)
+
+> **TEC502 - Concorrência e Conectividade (Problema 3 - VaiJunto com Blockchain)**
+
+O consórcio evoluiu mais uma vez: o registro do dinheiro (créditos dos passageiros, pagamento dos
+motoristas) e da conduta dos usuários (avaliações, denúncias, ausências, cancelamentos tardios) deixou
+de pertencer a qualquer empresa em particular. Essa seção documenta o **ledger distribuído** que
+substitui a reconciliação financeira mensal entre empresas (hoje sujeita a divergência e desconfiança)
+por um registro único, replicado, assinado e à prova de adulteração - sem nenhum servidor central e
+sem nenhuma empresa conseguindo decidir sozinha o que fica gravado.
+
+### 1. Arquitetura e Plataforma
+
+**Implementação própria em Go**, não um framework de blockchain/ledger de terceiros (Hyperledger
+Fabric, Tendermint, etc.) - decisão justificada pelo prazo do bloco e pelo fato de o consórcio já ter
+exatamente a infraestrutura que esse tipo de framework pediria: 3 nós com identidade fixa e conhecida,
+comunicação REST já estabelecida, relógio de Lamport e um protocolo de confirmação em duas fases (2PC)
+já comprovado. Reimplementar essas peças (hash chain, assinatura, quorum) sob medida foi mais rápido e
+mais fácil de defender linha a linha do que integrar e aprender um framework de terceiros em poucas
+horas.
+
+**Rede permissionada**, não pública: os validadores são exatamente os 3 nós-empresa que já existiam
+(`nodo-salvador`, `nodo-feira`, `nodo-reconcavo`) - não há (nem faria sentido haver) um validador
+anônimo ou externo ao consórcio. Cada nó roda, no mesmo processo `cmd/servidor`, tanto a lógica de
+caronas do Problema 2 quanto o seu próprio nó validador do ledger, reaproveitando a mesma porta REST
+(nenhum serviço novo no Docker Compose) e o mesmo relógio de Lamport.
+
+**Quem opera os nós:** cada empresa opera o seu próprio nó validador - a chave privada do nó
+(`-chave-nodo`, gerada automaticamente no primeiro boot em `dados/<empresa-id>.nodekey`) nunca sai da
+máquina daquela empresa. Os usuários finais (motoristas/passageiros) têm, por sua vez, a **própria**
+identidade criptográfica (seção 8), gerada e guardada no computador do cliente, nunca no servidor.
+
+**Arquivos:** `pkg/ledger/razao.go` · `pkg/consorcio/coordenador_ledger.go` · `cmd/servidor/ledger_bootstrap.go`
+
+---
+
+### 2. Consenso e Disponibilidade
+
+Cada transação vira um **bloco próprio** (não lotes de transações - simplificação deliberada, ver
+seção 3) que precisa de **quorum de maioria simples** (`N/2 + 1`; com os 3 nós de hoje, quorum = 2) de
+assinaturas de validadores distintos para ser considerado finalizado:
+
+1. **Propor:** o nó que recebeu a transação do cliente monta o bloco candidato (próxima altura da
+   cadeia, `hash_anterior` = topo atual) e o assina como seu primeiro voto.
+2. **Votar:** transmite o bloco, em paralelo, a todos os parceiros `ONLINE`/`SUSPEITO`. Cada validador
+   revalida a transação (assinatura, saldo, regra de negócio) **contra o seu próprio estado**
+   derivado - nenhum nó confia cegamente no proponente - e, se concordar, devolve sua assinatura sobre
+   o hash do bloco.
+3. **Finalizar:** reunido o quorum, o proponente aplica o bloco localmente e o retransmite a **todos**
+   os nós (inclusive os que não chegaram a votar a tempo), para que todos convirjam ao mesmo estado.
+
+Isso é, propositalmente, o **mesmo desenho** do 2PC de reservas do Problema 2 (Prepare/Hold com TTL +
+Commit), só que a decisão final exige maioria de validadores em vez de unanimidade dos participantes
+donos de cada trecho - adequado porque aqui não há "dono" de uma transação de valor, e sim um fato que
+precisa de testemunhas.
+
+**Tolerância a falhas:** com quorum = 2 de 3, **1 nó pode cair** sem interromper a rede - novas
+transações continuam sendo propostas e finalizadas pelos 2 sobreviventes normalmente (validado em
+`cmd/teste_ledger`, Fase 5). **Quando o nó derrubado volta a operar**, ele detecta estar defasado (seu
+próprio topo de cadeia não bate mais com o dos parceiros) e resincroniza puxando os blocos que faltam
+via `GET /api/v1/ledger/cadeia` - o mesmo mecanismo usado para autocura após adulteração (seção 3).
+
+**Limitação reconhecida:** como cada bloco contém uma única transação e a disputa pela próxima altura é
+resolvida por precedência de Lamport (seção abaixo), duas transações concorrentes **não relacionadas**
+(ex: uma avaliação e um pagamento, de contas diferentes) ainda competem pela mesma altura da cadeia -
+uma delas é recusada e precisa ser retentada pelo cliente, mesmo sem conflito real de saldo. O custo
+assumido é taxa de retentativa sob concorrência, em troca de um protocolo muito mais simples de
+implementar e auditar no prazo disponível - o mesmo trade-off "no-wait" já aceito no 2PC de reservas.
+
+**Arquivos:** `pkg/ledger/consenso.go` (`PropporBlocoLocal`/`VotarEmBloco`/`FinalizarBloco`) ·
+`pkg/consorcio/coordenador_ledger.go` (`ProporTransacao`)
+
+---
+
+### 3. Imutabilidade e Adulteração
+
+Cada bloco carrega o **hash do bloco anterior** (`hash_anterior`) e o seu próprio hash SHA-256
+(calculado sobre índice + hash anterior + hash da transação + proponente), além das **assinaturas de
+quorum** dos validadores que o aprovaram. A diferença para o WAL do Problema 2 (que só detecta
+corrupção *acidental* com um checksum CRC32 por linha, isolado) é estrutural: aqui, um nó que
+adultera um bloco antigo **no seu próprio arquivo** consegue recalcular o hash daquele bloco sozinho,
+mas **não** consegue produzir assinaturas válidas dos outros validadores para os blocos seguintes (que
+dependem do hash que acabou de mudar) sem a cooperação deles - tornando a adulteração detectável e,
+sem conluio da maioria da rede, irreversível.
+
+**O que acontece na prática** (demonstrado ao vivo em `cmd/teste_ledger`, Fase 6):
+1. Um nó é derrubado, seu arquivo `.ledger` é editado manualmente (valor de uma transação trocado,
+   sem recalcular nenhum hash - exatamente o que o tutor pode pedir na arguição) e o nó é reiniciado.
+2. No boot, `NovoLedger` percorre a cadeia local bloco a bloco, recalculando cada hash e contando as
+   assinaturas de quorum - a primeira divergência faz o nó se marcar como **não-íntegro** e truncar sua
+   cadeia em memória exatamente antes do bloco suspeito (`pkg/ledger/razao.go:carregarCadeiaValidandoIntegridade`).
+3. Automaticamente, sem intervenção manual, o nó busca a cadeia completa de um parceiro saudável
+   (`GET /api/v1/ledger/cadeia`), revalida-a do zero (mesma verificação de hash/quorum) e, se ela passar,
+   **sobrescreve** seu próprio arquivo com a versão correta (`Resincronizar`).
+4. Uma consulta de auditoria (`GET /api/v1/ledger/integridade` em cada um dos 3 nós) confirma o topo de
+   hash convergindo novamente entre todos.
+
+**Arquivos:** `pkg/ledger/bloco.go` (`VerificarHash`) · `pkg/ledger/razao.go`
+(`verificarBlocoIndependente`, `contarAssinaturasValidas`, `Resincronizar`) · `cmd/servidor/ledger_bootstrap.go`
+
+---
+
+### 4. Moeda Digital e Gasto Duplo
+
+**Modelo de saldo por conta** (não UTXO) - mais simples de implementar, auditar e explicar: cada conta
+(identificada pela chave pública do usuário, não pelo login) tem um saldo corrente, **derivado** por
+replay de toda a cadeia (nunca armazenado "à parte" sem poder ser reconstruído do zero a partir do
+arquivo). Toda transação de valor (`TRANSFERENCIA`, `COMPROMETIMENTO`, `LIBERACAO`, `DEVOLUCAO`) debita
+a origem e credita o(s) destino(s) atomicamente dentro do mesmo bloco.
+
+**Emissão:** cada novo usuário recebe, no cadastro, um crédito de boas-vindas (padrão 500 VJC,
+configurável via `-emissao-inicial`) - uma transação `EMISSAO` como qualquer outra, **sujeita ao mesmo
+quorum** de validadores (nenhuma empresa consegue emitir moeda sozinha: o bloco só finaliza com maioria
+de assinaturas de nós distintos).
+
+**Gasto duplo** é impedido pela combinação de três mecanismos, não um só:
+1. Toda transação é **validada contra o estado atual** (saldo corrente derivado da cadeia) por **cada**
+   validador antes de votar - não só pelo proponente.
+2. Duas transações que disputam a **mesma altura** da cadeia (a corrida real de concorrência) são
+   resolvidas por **precedência de Lamport** - o mesmo critério já usado para desempate de reservas de
+   vaga no Problema 2 - e só uma consegue quorum.
+3. Se as duas transações miram alturas diferentes (uma commitou antes da outra sequer ser proposta), o
+   saldo já debitado pela primeira faz a segunda falhar na validação de saldo insuficiente.
+
+Validado contra 3 processos reais em `cmd/teste_ledger` (Fase 4): duas transferências concorrentes de
+R$ 300 cada, disputando os mesmos R$ 450 de saldo - exatamente uma vence, a outra é recusada e sua
+reserva de vaga associada é desfeita automaticamente (compensação simétrica, seção 5).
+
+**Arquivos:** `pkg/ledger/transacao.go` · `pkg/ledger/consenso.go` (`validarTransacaoContraEstadoTravado`) ·
+`pkg/ledger/razao.go` (`ObterSaldo`, `aplicarEfeitoBloco`)
+
+---
+
+### 5. Pagamento do Itinerário
+
+A reserva continua **atômica** (2PC do Problema 2, inalterado), mas agora em duas camadas que se
+compensam mutuamente:
+
+1. **Reserva de vaga** (já existente): `ExecutarReserva2PC` confirma o assento em cada empresa
+   envolvida, local ou remota.
+2. **Comprometimento de crédito** (novo): só depois de ter o `ReservaID` real em mãos, o passageiro
+   assina uma transação `COMPROMETIMENTO` que retém o valor total numa conta-escrow pública
+   (`retido:<reserva_id>`). Se o ledger recusar (saldo insuficiente, ou a transação perder uma disputa
+   de consenso concorrente), a reserva de vaga é **desfeita automaticamente** - a viagem só é
+   considerada reservada de ponta a ponta quando as duas partes confirmam.
+
+Ao final da viagem, o próprio passageiro confirma a conclusão (assinando apenas o `ReservaID` - ver
+nota de assinatura na seção 8) e o servidor monta uma transação `LIBERACAO` que distribui o valor
+retido entre os motoristas de **cada trecho**, resolvendo o motorista e sua chave pública mesmo quando
+o trecho pertence a uma empresa parceira (`GET /api/v1/caronas/motorista-chave`, chamado ao nó dono do
+trecho). Isso é exatamente o ponto de atrito que motivou o ledger: o pagamento sai do passageiro e
+chega ao motorista **sem passar pelo caixa de nenhuma empresa**, eliminando a necessidade de reconciliação
+mensal entre bases de dados divergentes.
+
+Validado com processos reais (`cmd/teste_ledger`, Fase 3): itinerário de 2 trechos em **2 empresas
+diferentes** (R$20 + R$30); após a conclusão, o motorista da empresa parceira recebeu exatamente os
+R$30 do seu trecho, creditados diretamente pelo ledger - nenhuma das duas empresas intermediou o valor.
+
+**Arquivos:** `cmd/servidor/ledger_acoes.go` (`acaoComprometerCreditos`, `acaoConcluirViagem`) ·
+`pkg/consorcio/coordenador_ledger.go` (`MontarRateioLiberacao`) · `cmd/servidor/cache_reservas.go`
+
+---
+
+### 6. Regras de Cancelamento
+
+A regra - devolução integral se cancelado **antes** do dia da viagem, retenção de 20% (destinada a uma
+conta-sorvedouro pública e auditável, `taxa:cancelamento-tardio`, nunca ao caixa de uma empresa) se
+cancelado no dia da viagem ou depois - é aplicada **pela própria transação do ledger** (`DEVOLUCAO`),
+sujeita ao mesmo quorum de todos os outros fatos: não é o servidor que recebeu o pedido de cancelamento
+quem decide o desfecho, é a rede. Um cancelamento tardio também gera, automaticamente, um registro de
+reputação (`CANCELAMENTO_TARDIO`) vinculado ao passageiro.
+
+**Arquivos:** `cmd/servidor/ledger_acoes.go` (`proporDevolucaoCancelamento`)
+
+---
+
+### 7. Reputação
+
+Avaliações (`AVALIACAO`, nota 1-5), denúncias (`DENUNCIA`), ausências no embarque (`AUSENCIA_EMBARQUE`)
+e cancelamentos tardios (`CANCELAMENTO_TARDIO`) são transações do ledger como qualquer transferência de
+valor - **vinculadas à chave pública do usuário avaliado** (`ContaAlvo`), não ao login dentro do banco
+de uma empresa específica. Isso resolve, por construção, os dois problemas do enunciado:
+* **Nenhuma empresa consegue apagar, editar ou ocultar** um registro referente aos seus próprios
+  motoristas/passageiros - o registro está na cadeia replicada, não no banco daquela empresa.
+* **Trocar de empresa não apaga o histórico:** a identidade (chave pública) é do usuário, não da
+  empresa que o cadastrou - `pkg/ledger/razao.go:ObterHistoricoConta` reconstrói o histórico completo
+  de reputação de uma conta buscando na cadeia inteira, independente de qual empresa a registrou
+  originalmente.
+
+**Arquivos:** `pkg/ledger/transacao.go` (tipos `TxAvaliacao`/`TxDenuncia`/`TxAusencia`/`TxCancelamentoTardio`)
+
+---
+
+### 8. Identidade e Assinatura
+
+Cada motorista/passageiro gera, **no próprio cliente CLI** (`cmd/motorista`, `cmd/passageiro`), um par
+de chaves Ed25519 no primeiro cadastro/login - persistido em `dados_cliente/<papel>_<login>.key`
+(permissão 0600), **nunca enviado ao servidor**. O registro de identidade no ledger
+(`REGISTRO_IDENTIDADE`) é **auto-assinado**: prova que quem está se cadastrando possui mesmo a chave
+privada correspondente, sem exigir que o servidor confie em mais nada além dessa prova criptográfica.
+
+Toda transação de valor ou de reputação exige a assinatura do remetente (`De`) sobre o hash canônico da
+própria transação, verificada por todo validador antes de aceitá-la (`ValidarAssinatura`) - isso é o
+que impede, por construção, que um participante gaste créditos alheios, reserve em nome de outro ou
+avalie se passando por um passageiro que não viajou: o servidor da empresa **nunca tem acesso** à
+chave privada de ninguém, só repassa transações já assinadas.
+
+**Duas exceções conscientes e documentadas:**
+* `EMISSAO` não exige assinatura individual - sua legitimidade vem do quorum de validadores, não de uma
+  chave (nenhuma empresa consegue emitir moeda sozinha mesmo sem essa checagem).
+* `LIBERACAO` (conclusão de viagem) tem o signatário assinando **apenas o `ReservaID`**, não o hash
+  completo da transação - porque o rateio exato entre motoristas de trechos diferentes só é conhecido
+  pelo servidor *depois* de consultar quem dirigiu cada trecho (possivelmente em empresas parceiras);
+  exigir que o cliente pré-calculasse esse valor para assinar obrigaria uma negociação de 3
+  idas-e-vindas em vez de 1. Assinar o `ReservaID` já prova "eu autorizo liberar o pagamento desta
+  reserva específica" sem exigir conhecimento prévio do resultado do rateio.
+
+**Arquivos:** `pkg/ledger/identidade.go` · `pkg/ledger/transacao.go` (`Assinar`, `AssinarLiberacao`, `ValidarAssinatura`)
+
+---
+
+### 9. Auditoria
+
+Qualquer participante do consórcio pode consultar, em **qualquer um dos 3 nós** (não só no da empresa
+envolvida), o histórico completo de uma conta, de uma reserva, ou a cadeia inteira - a resposta vem
+diretamente do ledger replicado local daquele nó, sem repassar a pergunta para o servidor de nenhuma
+outra empresa:
+
+| Endpoint | Propósito |
+|---|---|
+| `GET /api/v1/ledger/saldo?conta=<chave_hex>` | Saldo corrente de uma conta |
+| `GET /api/v1/ledger/historico?conta=<chave_hex>` ou `?reserva_id=<id>` | Histórico completo (valor + reputação) |
+| `GET /api/v1/ledger/cadeia?desde=<indice>` | Blocos confirmados a partir de um índice (sincronização/auditoria) |
+| `GET /api/v1/ledger/integridade` | Topo de hash + status de integridade local |
+
+Do lado do cliente, `CONSULTAR_SALDO` e `CONSULTAR_EXTRATO` (menus "Ver saldo"/"Ver extrato" dos CLIs)
+expõem a mesma informação à própria conta do usuário autenticado.
+
+**Arquivos:** `pkg/consorcio/servidor_rest_ledger.go` · `pkg/ledger/razao.go`
+(`ObterHistoricoConta`, `ObterHistoricoReserva`, `ObterCadeiaDesde`)
+
+---
+
+### 10. Testes
+
+Dois níveis, como no Problema 2:
+
+**Unitários** (`pkg/ledger/ledger_test.go`, `go test ./pkg/ledger/...`): simulam 3 validadores em
+memória (sem HTTP) dirigindo manualmente o protocolo Propor→Votar→Finalizar -
+`TestConsenso_TransferenciaComQuorumAplicaEmTodosOsNos`,
+`TestConsenso_GastoDuploSoUmaTransacaoVence`, `TestComprometimentoELiberacao_PagaMotoristasExato`,
+`TestImutabilidade_BlocoAdulteradoReprovaIntegridadeNoBoot`.
+
+**Contra processos reais** (`cmd/teste_ledger`, sem mocks - compila e sobe 3 binários reais de
+`cmd/servidor`): cobre explicitamente os quatro focos pedidos pelo barema deste bloco:
+
+```bash
+go run ./cmd/teste_ledger
+```
+
+| Fase | O que valida |
+|---|---|
+| 2-3 | Emissão de boas-vindas + pagamento de itinerário **entre 2 empresas diferentes** |
+| 4 | **Gasto duplo**: 2 tentativas concorrentes de gastar o mesmo saldo - exatamente 1 vence |
+| 5 | **Falha de nó**: derruba 1 de 3 validadores (`SIGKILL`) e confirma que o quorum 2/3 continua |
+| 6 | **Adulteração**: edita o arquivo `.ledger` de um nó parado e confirma detecção + auto-resincronização |
+
+Resultado real obtido (2026-12-07), todos os 10 cenários auditados com veredito ✅ PASS:
+```
+[PASS] emissao inicial de boas-vindas creditada ao passageiro (esperado 500, obtido 500.00)
+[PASS] reserva atomica cross-empresa confirmada
+[PASS] creditos comprometidos (retidos) para a reserva
+[PASS] saldo do passageiro apos comprometimento (esperado 450, obtido 450.00)
+[PASS] viagem concluida - pagamento liberado
+[PASS] motorista da empresa nodo-salvador recebeu o valor exato do seu trecho (500+20=520)
+[PASS] motorista de EMPRESA PARCEIRA (nodo-feira) recebeu o valor exato do seu trecho (500+30=530)
+[PASS] exatamente 1 das 2 tentativas concorrentes de gastar o mesmo saldo venceu
+[PASS] saldo final do passageiro apos o gasto duplo resolvido (esperado 150, obtido 150.00)
+[PASS] nova transacao aceita pela rede mesmo com 1 de 3 validadores fora do ar (quorum 2/3 mantido)
+[PASS] nodo-salvador se autocurou apos a adulteracao sem intervencao manual
+VEREDITO GERAL: ✅ TODOS OS CENARIOS DO BAREMA (item 10) PASSARAM
+```
+
+---
+
+### 11. Emulação
+
+Mesma infraestrutura Docker Compose do Problema 2, **sem nenhum serviço novo**: o consenso do ledger
+reaproveita o mesmo listener REST inter-empresas que já existia, e os arquivos novos (`<empresa-id>.nodekey`,
+`<empresa-id>.ledger`) caem no mesmo volume já montado em `/app/dados` para o WAL. Para a arguição:
+
+* **Derrubar um nó durante o consenso:** `docker kill -s SIGKILL vaijunto_nodo_feira` a qualquer
+  momento, inclusive em pleno `votar`/`finalizar` de uma transação - a rede segue operando com os 2
+  sobreviventes (quorum 2/3).
+* **Adulterar o histórico de um nó:** parar o container, editar o arquivo `.ledger` no volume Docker
+  correspondente (`docker volume inspect wal_nodo_feira`), reiniciar - o log mostra
+  `[LEDGER][CRITICO] integridade comprometida` seguido da resincronização automática.
+* Consultar `GET /api/v1/ledger/integridade` em cada um dos 3 nós (`curl localhost:909{1,2,3}/api/v1/ledger/integridade`)
+  para mostrar a convergência (ou divergência, durante a janela de adulteração) ao vivo.
 
 ---
 
@@ -227,12 +548,16 @@ Toda reserva - local ou entre empresas - passa pelo mesmo protocolo de duas fase
    * Adicione paradas intermediárias (ex: *Simões Filho*, *Amélia Rodrigues*).
    * Informe a data (AAAA-MM-DD), horários, assentos livres e preço por trecho.
 3. **Listar e Cancelar:** Consulte suas caronas ativas e o status de ocupação de cada sub-trecho ou cancele uma carona se necessário.
+4. **Ver saldo/extrato (ledger):** Consulte os créditos (VJC) recebidos como pagamento, direto do ledger replicado do consórcio.
+5. **Avaliar/Denunciar passageiro:** Registra uma avaliação ou denúncia assinada, vinculada à chave pública do passageiro - pública e permanente, nenhuma empresa consegue apagar.
 
 ### Para Passageiros (`cmd/passageiro`):
-1. **Cadastrar/Login:** Cadastre-se escolhendo o papel de passageiro e efetue o login.
+1. **Cadastrar/Login:** Cadastre-se escolhendo o papel de passageiro e efetue o login - no primeiro cadastro, o cliente gera sua própria identidade criptográfica (Ed25519) e recebe 500 VJC de boas-vindas.
 2. **Buscar Itinerários:** Informe a cidade de partida, destino e data. O sistema trará todas as opções de itinerários diretos ou combinados ordenados por menor preço e horário.
-3. **Reservar:** Selecione o itinerário desejado para efetuar a reserva atômica.
-4. **Listar e Cancelar Reservas:** Consulte seu histórico de reservas ou cancele uma reserva devolvendo as vagas ao inventário.
+3. **Reservar:** Selecione o itinerário desejado para efetuar a reserva atômica - a vaga é confirmada via 2PC e, em seguida, o cliente assina automaticamente o comprometimento dos créditos equivalentes no ledger.
+4. **Listar e Cancelar Reservas:** Consulte seu histórico de reservas ou cancele uma reserva devolvendo as vagas ao inventário (devolução/retenção de créditos conforme o prazo - ver seção "Problema 3", item 6).
+5. **Concluir viagem:** Confirma que a viagem terminou, liberando o pagamento retido diretamente aos motoristas de cada trecho (mesmo de empresas parceiras).
+6. **Ver saldo/extrato (ledger) e Avaliar/Denunciar motorista:** mesma lógica do cliente motorista, espelhada.
 
 > O passageiro conecta-se a uma única empresa, mas a busca atravessa o consórcio inteiro: itinerários
 > podem combinar trechos de caronas publicadas em empresas diferentes (`CoordenadorDistribuido.
@@ -291,11 +616,16 @@ go run ./cmd/simulador -servidores=localhost:8081,localhost:8082,localhost:8083 
 
 # Robô de caos (sobe 3 nós sozinho, mata um com SIGKILL, audita recuperação)
 go run ./cmd/teste_falhas -no-alvo=nodo-feira -tempo-queda=5s
+
+# Robô do ledger distribuído (Problema 3): gasto duplo, pagamento cross-empresa,
+# adulteracao de historico e falha de no durante o consenso - sobe 3 nos sozinho.
+go run ./cmd/teste_ledger
 ```
 
-Os resultados reais dessas três ferramentas, incluindo a auditoria de compensação do 2PC sob falha
-de um nó e a verificação de integridade pós-recuperação via WAL, estão documentados com números em
-**[`docs/api_consorcio.md`](docs/api_consorcio.md#7-ferramentas-de-validação-bloco-5)**.
+Os resultados reais dessas três primeiras ferramentas, incluindo a auditoria de compensação do 2PC sob
+falha de um nó e a verificação de integridade pós-recuperação via WAL, estão documentados com números
+em **[`docs/api_consorcio.md`](docs/api_consorcio.md#7-ferramentas-de-validação-bloco-5)**; os
+resultados do `cmd/teste_ledger` estão na seção "Problema 3" (item 10) acima.
 
 ---
 
@@ -338,8 +668,9 @@ go test -race ./...    # com detector de condições de corrida
 
 Cobertura inclui: cadastro/autenticação, reserva atômica e cancelamento, expiração de holds,
 persistência e recuperação via WAL, relógio de Lamport, Scatter-Gather com tolerância a falha
-parcial, Two-Phase Commit (commit multi-nó, abort com compensação) e a rotina automática de
-heartbeat detectando a queda de um membro em tempo real.
+parcial, Two-Phase Commit (commit multi-nó, abort com compensação), a rotina automática de
+heartbeat detectando a queda de um membro em tempo real, e (`pkg/ledger`) consenso por quorum,
+gasto duplo, pagamento/liberação de comprometimento e detecção de adulteração de histórico.
 
 ---
 
@@ -366,3 +697,14 @@ heartbeat detectando a queda de um membro em tempo real.
    go run ./cmd/teste_falhas -no-alvo=nodo-feira -tempo-queda=5s
    ```
    Mostre o veredito final: zero perda de dados, zero overbooking, isolamento de falha confirmado.
+8. **Ledger distribuído (Problema 3):** explique o consenso por quorum (seção "Problema 3", item 2) e
+   o encadeamento por hash (item 3), então demonstre ao vivo:
+   ```bash
+   go run ./cmd/teste_ledger
+   ```
+   Narre cada fase: pagamento de itinerário entre 2 empresas sem intermediação de caixa (item 5),
+   gasto duplo resolvido por consenso (item 4), queda de 1 de 3 validadores sem parar a rede (item 2),
+   e a adulteração de um nó parado sendo detectada e autocurada sem intervenção manual (item 3). Se o
+   tutor pedir para interromper um nó ou adulterar o histórico na hora, use
+   `docker kill -s SIGKILL <container>` e edite o arquivo `.ledger` no volume correspondente (seção
+   "Problema 3", item 11) - o comportamento é idêntico ao do robô.

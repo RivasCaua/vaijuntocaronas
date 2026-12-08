@@ -17,6 +17,7 @@ import (
 
 	"vaijunto/pkg/consorcio"
 	"vaijunto/pkg/estado"
+	"vaijunto/pkg/ledger"
 	"vaijunto/pkg/protocolo"
 )
 
@@ -31,6 +32,17 @@ type ServidorContexto struct {
 	Relogio     *consorcio.RelogioLamport
 	NodoLocal   consorcio.NodoDTO
 	Coordenador *consorcio.CoordenadorDistribuido
+	// CoordenadorLedger orquestra o consenso do ledger distribuido (moeda digital, pagamento,
+	// reputacao, identidade - Problema 3). Pode ser nil se o bootstrap de chaves dos validadores
+	// parceiros falhar por completo no boot (ver iniciarLedger) - as acoes de ledger entao respondem
+	// erro explicito em vez de travar o restante do servidor.
+	CoordenadorLedger *consorcio.CoordenadorLedger
+	// ValorEmissaoInicial e o credito (VJC) emitido a cada novo usuario cadastrado neste nodo.
+	ValorEmissaoInicial float64
+	// ReservasPendentes cacheia a ReservaDTO completa de cada reserva confirmada por este nodo - ver
+	// cache_reservas.go para o motivo (resolve corretamente tanto reservas locais quanto reservas
+	// cross-empresa, cujo ReservaID e o identificador composto da transacao 2PC).
+	ReservasPendentes *cacheReservas
 }
 
 func main() {
@@ -42,10 +54,19 @@ func main() {
 	caminhoWAL := flag.String("wal", "", "Caminho do arquivo de Write-Ahead Log (padrao: dados/<empresa-id>.wal)")
 	membrosFlag := flag.String("membros", "", "Empresas parceiras do consorcio no formato id@host:porta_rest separadas por virgula")
 	heartbeatIntervalo := flag.Duration("heartbeat-intervalo", 2*time.Second, "Intervalo entre heartbeats automaticos enviados aos parceiros do consorcio")
+	caminhoChaveNodo := flag.String("chave-nodo", "", "Caminho do arquivo de chave privada Ed25519 deste nodo validador (padrao: dados/<empresa-id>.nodekey)")
+	caminhoLedger := flag.String("ledger", "", "Caminho do arquivo do ledger distribuido (padrao: dados/<empresa-id>.ledger)")
+	valorEmissaoInicial := flag.Float64("emissao-inicial", 500.0, "Creditos (VJC) emitidos a cada novo passageiro/motorista cadastrado, sujeitos a quorum dos validadores")
 	flag.Parse()
 
 	if strings.TrimSpace(*caminhoWAL) == "" {
 		*caminhoWAL = fmt.Sprintf("dados/%s.wal", *empresaID)
+	}
+	if strings.TrimSpace(*caminhoChaveNodo) == "" {
+		*caminhoChaveNodo = fmt.Sprintf("dados/%s.nodekey", *empresaID)
+	}
+	if strings.TrimSpace(*caminhoLedger) == "" {
+		*caminhoLedger = fmt.Sprintf("dados/%s.ledger", *empresaID)
 	}
 
 	fmt.Println("================================================================")
@@ -112,6 +133,14 @@ func main() {
 		coordenador.IniciarRotinaHeartbeat(*heartbeatIntervalo, 1, 3)
 	}
 
+	// --- 3.1 IDENTIDADE CRIPTOGRAFICA DESTE NODO VALIDADOR (LEDGER DISTRIBUIDO) ---
+	// Gerada/carregada ANTES do listener REST abrir, porque o proprio listener precisa dela para
+	// responder /api/v1/ledger/chave-nodo aos parceiros durante o bootstrap do consenso (abaixo).
+	identidadeNodo, err := ledger.CarregarOuCriarIdentidade(*caminhoChaveNodo)
+	if err != nil {
+		log.Fatalf("[ERRO] Falha ao carregar/criar identidade do nodo validador: %v", err)
+	}
+
 	// Limpeza automatica de holds (leases do 2PC) orfaos: sem isso, um assento provisoriamente
 	// retido na Fase 1 (Prepare) so e devolvido ao inventario na proxima vez que ALGUEM mais tentar
 	// um hold/commit no mesmo trecho - em um no de baixo trafego, um cliente que cai entre Prepare e
@@ -123,23 +152,34 @@ func main() {
 	// retornando imediatamente: a partir daqui o listener REST ja esta ativo e concorrente
 	// com o listener TCP de clientes que sera aberto na sequencia.
 	servidorREST := consorcio.NovoServidorREST(consorcio.ConfigServidorREST{
-		NodoLocal:   nodoLocal,
-		Membros:     membros,
-		Gerenciador: gerenciador,
-		Relogio:     relogio,
-		WAL:         wal,
-		Coordenador: coordenador,
+		NodoLocal:      nodoLocal,
+		Membros:        membros,
+		Gerenciador:    gerenciador,
+		Relogio:        relogio,
+		WAL:            wal,
+		Coordenador:    coordenador,
+		IdentidadeNodo: identidadeNodo,
 	})
 	if err := servidorREST.Iniciar(*portaREST); err != nil {
 		log.Fatalf("[ERRO] Falha ao iniciar listener REST na porta %d: %v", *portaREST, err)
 	}
 
+	// --- 3.2 BOOTSTRAP DO CONSENSO DO LEDGER DISTRIBUIDO ---
+	// So pode acontecer DEPOIS do listener REST estar no ar (para responder aos parceiros) e
+	// idealmente depois deles tambem estarem - por isso a descoberta de chaves abaixo tolera retentar
+	// por alguns segundos antes de desistir de um parceiro especifico (nao impede o boot deste nodo).
+	coordenadorLedger := iniciarLedger(*empresaID, *caminhoLedger, identidadeNodo, coordenador, gerenciador, relogio)
+	servidorREST.DefinirCoordenadorLedger(coordenadorLedger)
+
 	ctx := &ServidorContexto{
-		Gerenciador: gerenciador,
-		WAL:         wal,
-		Relogio:     relogio,
-		NodoLocal:   nodoLocal,
-		Coordenador: coordenador,
+		Gerenciador:       gerenciador,
+		WAL:               wal,
+		Relogio:           relogio,
+		NodoLocal:         nodoLocal,
+		Coordenador:         coordenador,
+		CoordenadorLedger:   coordenadorLedger,
+		ValorEmissaoInicial: *valorEmissaoInicial,
+		ReservasPendentes:   novoCacheReservas(),
 	}
 
 	// --- 5. LISTENER TCP (ATENDIMENTO DE MOTORISTAS E PASSAGEIROS) ---
@@ -159,6 +199,12 @@ func main() {
 		fmt.Printf("Heartbeat:        automatico a cada %s (SUSPEITO apos 1 falha, OFFLINE apos 3)\n", heartbeatIntervalo.String())
 	}
 	fmt.Println("Concorrencia:     Goroutines e sync.RWMutex ativos")
+	if coordenadorLedger != nil {
+		l := coordenadorLedger.Ledger()
+		fmt.Printf("Ledger:           %s (topo LSN: %d | integro: %v | chave: %s...)\n", *caminhoLedger, l.TopoIndice(), l.EstaIntegro(), identidadeNodo.ChavePublicaHex()[:12])
+	} else {
+		fmt.Println("Ledger:           DESATIVADO (falha no bootstrap - ver avisos [LEDGER] acima)")
+	}
 	fmt.Println("================================================================")
 
 	canalSinal := make(chan os.Signal, 1)
@@ -177,6 +223,11 @@ func main() {
 		}
 		if err := wal.Fechar(); err != nil {
 			log.Printf("[AVISO] Falha ao fechar WAL: %v", err)
+		}
+		if coordenadorLedger != nil {
+			if err := coordenadorLedger.Ledger().Fechar(); err != nil {
+				log.Printf("[AVISO] Falha ao fechar ledger: %v", err)
+			}
 		}
 		os.Exit(0)
 	}()
@@ -466,6 +517,14 @@ func processarRequisicao(req protocolo.Requisicao, ctx *ServidorContexto, idClie
 		}
 
 		log.Printf("[CADASTRO SUCESSO] Cliente #%d | Usuario: '%s' | Papel: %s", idCliente, req.Usuario, req.Papel)
+
+		// Registra a identidade criptografica do usuario no ledger distribuido (se o cliente enviou
+		// uma transacao de REGISTRO_IDENTIDADE ja assinada com a chave privada gerada localmente) e
+		// emite os creditos (VJC) de boas-vindas - ambos sujeitos ao quorum dos validadores do
+		// consorcio, nunca decididos unilateralmente por esta empresa. Falhas aqui nao desfazem o
+		// cadastro TCP ja confirmado (ver registrarIdentidadeEEmissaoInicial).
+		registrarIdentidadeEEmissaoInicial(ctx, loginNorm, req.TransacaoLedger, ctx.ValorEmissaoInicial)
+
 		return protocolo.Resposta{
 			Status:   protocolo.StatusOK,
 			Mensagem: fmt.Sprintf("Usuario '%s' (%s) cadastrado com sucesso.", req.Usuario, req.Papel),
@@ -565,6 +624,8 @@ func processarRequisicao(req protocolo.Requisicao, ctx *ServidorContexto, idClie
 			return protocolo.Resposta{Status: protocolo.StatusErro, Erro: err.Error()}
 		}
 
+		ctx.ReservasPendentes.guardar(reserva)
+
 		log.Printf("[RESERVA CONFIRMADA] Cliente #%d | ID: %s", idCliente, reserva.ReservaID)
 		return protocolo.Resposta{
 			Status:    protocolo.StatusOK,
@@ -613,6 +674,13 @@ func processarRequisicao(req protocolo.Requisicao, ctx *ServidorContexto, idClie
 			return protocolo.Resposta{Status: protocolo.StatusErro, Erro: err.Error()}
 		}
 
+		// Captura a data da viagem ANTES de cancelar - necessaria para a regra de cancelamento do
+		// ledger (devolucao integral ou retencao parcial conforme o prazo, ver
+		// proporDevolucaoCancelamento). Usa o cache de reservas (nao GerenciadorEstado.ObterReserva)
+		// porque uma reserva cross-empresa tem como ReservaID o identificador composto da transacao
+		// 2PC, que nao existe no estado local deste nodo (ver cache_reservas.go).
+		reservaAntes, okReserva := ctx.ReservasPendentes.obter(req.ReservaID)
+
 		// A persistencia roda DENTRO da mesma trava que devolve a vaga ao inventario (ver
 		// gerenciador.CancelarReservaComPersistencia): se o WAL falhar, a vaga nunca chega a ficar
 		// visivelmente livre para um concorrente - o cancelamento e desfeito atomicamente ali mesmo.
@@ -626,8 +694,33 @@ func processarRequisicao(req protocolo.Requisicao, ctx *ServidorContexto, idClie
 			return protocolo.Resposta{Status: protocolo.StatusErro, Erro: err.Error()}
 		}
 
+		if okReserva {
+			proporDevolucaoCancelamento(ctx, req.ReservaID, reservaAntes.Data, usuario.Login)
+		}
+
 		log.Printf("[RESERVA CANCELADA] Cliente #%d | ID: %s", idCliente, req.ReservaID)
 		return protocolo.Resposta{Status: protocolo.StatusOK, Mensagem: fmt.Sprintf("Reserva '%s' cancelada com sucesso. Vagas devolvidas.", req.ReservaID)}
+
+	case protocolo.AcaoConsultarChavePublica:
+		return acaoConsultarChavePublica(req, ctx)
+
+	case protocolo.AcaoComprometerCreditos:
+		return acaoComprometerCreditos(req, ctx, idCliente)
+
+	case protocolo.AcaoConcluirViagem:
+		return acaoConcluirViagem(req, ctx)
+
+	case protocolo.AcaoAvaliar:
+		return acaoAvaliarOuDenunciar(req, ctx, ledger.TxAvaliacao)
+
+	case protocolo.AcaoDenunciar:
+		return acaoAvaliarOuDenunciar(req, ctx, ledger.TxDenuncia)
+
+	case protocolo.AcaoConsultarSaldo:
+		return acaoConsultarSaldo(req, ctx)
+
+	case protocolo.AcaoConsultarExtrato:
+		return acaoConsultarExtrato(req, ctx)
 
 	default:
 		log.Printf("[ACAO INVALIDA] Cliente #%d | Acao nao reconhecida: '%s'", idCliente, req.Acao)

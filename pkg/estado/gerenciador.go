@@ -716,6 +716,20 @@ func (g *GerenciadorEstado) ListarTodasCaronasAtivas(data string) ([]protocolo.C
 	return caronasDTO, nil
 }
 
+// ObterMotoristaCarona retorna o login do motorista dono da carona especificada - usado pelo ledger
+// distribuido para resolver a quem pagar ao concluir uma viagem cujos trechos atravessam empresas
+// diferentes (cada nodo so conhece o motorista das SUAS proprias caronas).
+func (g *GerenciadorEstado) ObterMotoristaCarona(caronaID string) (string, error) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	c, existe := g.caronas[caronaID]
+	if !existe {
+		return "", fmt.Errorf("carona %s nao encontrada", caronaID)
+	}
+	return c.MotoristaLogin, nil
+}
+
 // ObterEmpresaCarona retorna a empresa parceira dona da carona especificada
 func (g *GerenciadorEstado) ObterEmpresaCarona(caronaID string) (string, error) {
 	g.mu.RLock()
